@@ -17,6 +17,8 @@ struct Surface {
     int hot = None, selected = None;
     float scale = 1.f;
     std::wstring keyName = L"Alt + W";
+    int desktopNumber = 0;
+    bool waitingForDesktop = false;
     HICON logo{};
     HBITMAP backdrop{};
     std::map<std::wstring, HICON> icons;
@@ -179,12 +181,22 @@ struct Surface {
             g.DrawLine(&plus,x+163,y+28,x+177,y+28);
             g.DrawLine(&plus,x+170,y+21,x+170,y+35);
             text(g,L"添加",x+180,y,40,56,14,mint);
-            text(g,L"返回",x+229,y,40,56,14,white);
-            pill(g,x+273,y+16,70,24,7,gp::Color(26,235,248,250));
-            text(g,keyName,x+273,y,70,56,keyName.size()>8 ? 10 : 12,gp::Color(211,224,234),true);
+            if (desktopNumber) {
+                text(g,L"桌面 "+std::to_wstring(desktopNumber),x+223,y,51,56,13,white);
+                pill(g,x+275,y+16,71,24,7,gp::Color(26,235,248,250));
+                text(g,L"Win Ctrl ↔",x+275,y,71,56,12,gp::Color(211,224,234),true);
+            } else {
+                text(g,L"返回",x+229,y,40,56,14,white);
+                pill(g,x+273,y+16,70,24,7,gp::Color(26,235,248,250));
+                text(g,keyName,x+273,y,70,56,keyName.size()>8 ? 10 : 12,gp::Color(211,224,234),true);
+            }
             gp::SolidBrush dot(white);
             for (int n=0;n<3;++n) g.FillEllipse(&dot,x+361+8*n,y+26,4,4);
-            if (links.entries.empty() || pages() > 1) {
+            if (waitingForDesktop) {
+                pill(g,(width-410)/2,y-44,410,30,15,gp::Color(225,14,31,43));
+                text(g,L"按 Win + Ctrl + D 新建桌面，DeskGlade 会跟过去。Esc 取消",
+                     0,y-44,width,30,13,white);
+            } else if (links.entries.empty() || pages() > 1) {
                 std::wstring hint = links.entries.empty() ? L"拖入文件或文件夹，添加快捷方式" :
                     L"滚轮翻页    " + std::to_wstring(page+1) + L" / " + std::to_wstring(pages());
                 int span = links.entries.empty() ? 236 : 158;

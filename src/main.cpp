@@ -5,17 +5,24 @@
 #include <shobjidl.h>
 #include <shellapi.h>
 #include "surface.h"
+#include "virtual_desktop.h"
 
 namespace {
 constexpr wchar_t caption[] = L"DeskGlade";
 constexpr wchar_t windowClass[] = L"DeskGlade.Shortcuts.Main";
 constexpr UINT trayMessage = WM_APP+1, activateMessage = WM_APP+2;
-enum Command { PickFile=1, PickFolder, Return, Exit, Launch, Remove, Show };
+enum Command { PickFile=1, PickFolder, Return, Exit, Launch, Remove, Show,
+               NewDesktop, Unbind, CancelNew, DesktopBase=100 };
+constexpr UINT_PTR setupTimeout=81, desktopChanged=82;
 const UINT taskbarRestart = RegisterWindowMessageW(L"TaskbarCreated");
 
 struct Desktop : Surface {
     NOTIFYICONDATAW tray{};
     bool hasTray=false, hasHotkey=false, modal=false;
+    Workspaces views;
+    GUID binding{};
+    std::vector<GUID> previous;
+    bool listening=false;
 
     void warn(const wchar_t* message) {
         modal=true;
@@ -23,6 +30,89 @@ struct Desktop : Surface {
         modal=false;
     }
     void refresh() { InvalidateRect(hwnd,nullptr,FALSE); }
+
+    void cancelSetup() {
+        KillTimer(hwnd,setupTimeout);
+        previous.clear();
+        waitingForDesktop=false;
+        refresh();
+    }
+    void explain() {
+        warn(L"用 Win + Ctrl + ← 或 → 切换系统桌面。\n按 Win + Tab 可以查看全部桌面。");
+    }
+    void notify(const std::wstring& message) {
+        if (!hasTray) return;
+        NOTIFYICONDATAW info{};
+        info.cbSize=sizeof(info); info.hWnd=hwnd; info.uID=1;
+        info.uFlags=NIF_INFO;
+        lstrcpynW(info.szInfoTitle,caption,ARRAYSIZE(info.szInfoTitle));
+        lstrcpynW(info.szInfo,message.c_str(),ARRAYSIZE(info.szInfo));
+        Shell_NotifyIconW(NIM_MODIFY,&info);
+    }
+    bool attach(const GUID& id, bool persist) {
+        if (id==GUID_NULL || !views.query() || !views.number(id)) return false;
+        // The shell needs a visible top-level window before it can assign a desktop.
+        // Keep it out of the work area until the shell confirms its destination.
+        bool hidden=!IsWindowVisible(hwnd);
+        if (hidden) {
+            SetWindowPos(hwnd,HWND_BOTTOM,-16000,-16000,2,2,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        }
+        if (!views.moveOwn(hwnd,id)) {
+            if (hidden) ShowWindow(hwnd,SW_HIDE);
+            return false;
+        }
+        binding=id; desktopNumber=views.number(id);
+        cancelSetup();
+        if (persist && !Workspaces::save(links.file,id))
+            notify(L"这次绑定已生效，但无法保存到下次启动。");
+        fit();
+        SetWindowPos(hwnd,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        refresh();
+        return true;
+    }
+    void detach() {
+        cancelSetup();
+        binding=GUID_NULL; desktopNumber=0;
+        if (!Workspaces::save(links.file,GUID_NULL)) notify(L"无法清除上次保存的桌面绑定。");
+        hide();
+    }
+    void beginSetup() {
+        if (!listening || !views.query()) {
+            warn(L"请先用 Win + Ctrl + D 新建系统桌面，再从托盘菜单选择要绑定的桌面。");
+            return;
+        }
+        previous=views.order;
+        waitingForDesktop=true;
+        SetTimer(hwnd,setupTimeout,60000,nullptr);
+        notify(L"一分钟内按 Win + Ctrl + D，DeskGlade 将移到新建的系统桌面。");
+        refresh();
+    }
+    void syncDesktop() {
+        if (!views.query()) return;
+        if (waitingForDesktop && views.order.size()>previous.size() &&
+            std::find(previous.begin(),previous.end(),views.current)==previous.end()) {
+            GUID fresh=views.current;
+            if (!attach(fresh,true)) {
+                cancelSetup();
+                notify(L"系统桌面已创建。请在托盘菜单里选择新桌面重新绑定。");
+            }
+            return;
+        }
+        if (binding==GUID_NULL) return;
+        if (!views.number(binding)) {
+            detach();
+            notify(L"绑定的桌面已关闭，DeskGlade 已收起。");
+            return;
+        }
+        desktopNumber=views.number(binding);
+        if (views.current==binding) {
+            if (IsIconic(hwnd)) ShowWindow(hwnd,SW_SHOWNOACTIVATE);
+            fit();
+            refresh();
+        } else {
+            release();
+        }
+    }
 
     void fit() {
         RECT work{};
@@ -32,8 +122,14 @@ struct Desktop : Surface {
     }
     void reveal() {
         if (modal) return;
+        if (desktopNumber && views.query() && views.current!=binding) {
+            notify(L"DeskGlade 在桌面 "+std::to_wstring(desktopNumber)+
+                   L"。请按 Win + Ctrl + ← 或 → 切换，或按 Win + Tab 选择。");
+            return;
+        }
         fit();
         ShowWindow(hwnd,SW_RESTORE);
+        if (!desktopNumber && views.query()) views.moveOwn(hwnd,views.current);
         SetForegroundWindow(hwnd);
         refresh();
     }
@@ -45,6 +141,7 @@ struct Desktop : Surface {
         selected=hot=None;
     }
     void toggle() {
+        if (desktopNumber) { reveal(); return; }
         if (IsWindowVisible(hwnd) && GetForegroundWindow()==hwnd) hide(); else reveal();
     }
     void installTray() {
@@ -55,13 +152,28 @@ struct Desktop : Surface {
         lstrcpynW(tray.szTip,tip.c_str(),ARRAYSIZE(tray.szTip));
         hasTray = Shell_NotifyIconW(NIM_ADD,&tray)!=FALSE;
     }
-    void start() {
+    void start(int requested, bool hidden) {
+        listening=views.listen();
         hasHotkey = RegisterHotKey(hwnd,1,MOD_ALT|MOD_NOREPEAT,'W')!=FALSE;
         if (!hasHotkey) {
             hasHotkey=RegisterHotKey(hwnd,1,MOD_ALT|MOD_CONTROL|MOD_NOREPEAT,'W')!=FALSE;
             keyName = hasHotkey ? L"Ctrl+Alt+W" : L"Esc";
         }
         installTray();
+        GUID id=Workspaces::saved(links.file);
+        if (requested>0) {
+            if (!views.query() || requested>int(views.order.size())) {
+                notify(L"目标桌面不存在，未改变绑定。");
+                return;
+            }
+            id=views.order[requested-1];
+        }
+        if (id!=GUID_NULL) {
+            if (attach(id,requested>0)) return;
+            notify(L"找不到绑定的系统桌面。请用托盘菜单重新选择。");
+            if (hasTray) return;
+        }
+        if (!hidden || !hasTray) reveal();
     }
 
     void commit(Links& changed, int focus) {
@@ -189,16 +301,41 @@ struct Desktop : Surface {
             option(PickFolder,L"添加文件夹…");
             if (source!=Add) {
                 AppendMenuW(popup,MF_SEPARATOR,0,nullptr);
-                option(Return,L"返回原桌面\tEsc");
+                if (!desktopNumber) option(Return,L"返回原桌面\tEsc");
             }
         }
-        if (fromTray || (source<0 && source!=Add)) option(Exit,L"退出 DeskGlade");
-        SetForegroundWindow(hwnd);
+        std::vector<GUID> targets;
+        if (fromTray || (source<0 && source!=Add)) {
+            if (views.query()) {
+                targets=views.order;
+                AppendMenuW(popup,MF_SEPARATOR,0,nullptr);
+                option(waitingForDesktop?CancelNew:NewDesktop,
+                       waitingForDesktop?L"取消新建":L"移到新建的系统桌面…");
+                HMENU list=CreatePopupMenu();
+                for (int n=0;n<int(targets.size());++n) {
+                    std::wstring title=L"桌面 "+std::to_wstring(n+1);
+                    if (targets[n]==views.current) title+=L"（当前）";
+                    AppendMenuW(list,MF_STRING|(targets[n]==binding?MF_CHECKED:0),DesktopBase+n,title.c_str());
+                }
+                AppendMenuW(popup,MF_POPUP,reinterpret_cast<UINT_PTR>(list),L"绑定到已有桌面");
+            }
+            if (desktopNumber) option(Unbind,L"解除绑定，恢复普通窗口模式");
+            AppendMenuW(popup,MF_SEPARATOR,0,nullptr);
+            option(Exit,L"退出 DeskGlade");
+        }
+        if (!desktopNumber || views.current==binding) SetForegroundWindow(hwnd);
         auto cmd=TrackPopupMenu(popup,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,
                                 pos.x,pos.y,0,hwnd,nullptr);
         DestroyMenu(popup);
         PostMessageW(hwnd,WM_NULL,0,0);
+        if (cmd>=DesktopBase && cmd-DesktopBase<int(targets.size())) {
+            if (!attach(targets[cmd-DesktopBase],true)) notify(L"绑定失败，请检查桌面是否还存在。");
+            return;
+        }
         switch(cmd) {
+            case NewDesktop: beginSetup(); break;
+            case CancelNew: cancelSetup(); break;
+            case Unbind: detach(); break;
             case PickFile: pick(false); break;
             case PickFolder: pick(true); break;
             case Launch: launch(); break;
@@ -210,7 +347,12 @@ struct Desktop : Surface {
     }
 
     void key(WPARAM vk) {
-        if (vk==VK_ESCAPE) { hide(); return; }
+        if (vk==VK_ESCAPE) {
+            if (waitingForDesktop) cancelSetup();
+            else if (desktopNumber) explain();
+            else hide();
+            return;
+        }
         if (vk=='V' && (GetKeyState(VK_CONTROL)&0x8000)) { paste(); return; }
         if (vk==VK_INSERT) { pick(false); return; }
         if (vk==VK_RETURN) { launch(); return; }
@@ -227,8 +369,19 @@ struct Desktop : Surface {
     }
 
     LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
-        if (msg==taskbarRestart) { installTray(); return 0; }
+        if (msg==taskbarRestart) {
+            installTray();
+            if (views.manager) { views.manager->Release(); views.manager=nullptr; }
+            SetTimer(hwnd,desktopChanged,500,nullptr); return 0;
+        }
         switch(msg) {
+        case WM_TIMER:
+            if (wp==setupTimeout) cancelSetup();
+            if (wp==desktopChanged) { KillTimer(hwnd,desktopChanged); syncDesktop(); }
+            return 0;
+        case WM_SYSCOMMAND:
+            if (desktopNumber && (wp&0xfff0)==SC_MINIMIZE) return 0;
+            break;
         case WM_HOTKEY: toggle(); return 0;
         case activateMessage: reveal(); return 0;
         case trayMessage:
@@ -274,7 +427,7 @@ struct Desktop : Surface {
         case WM_MOUSEWHEEL: turn(GET_WHEEL_DELTA_WPARAM(wp)>0?-1:1); return 0;
         case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
             int i=hit(GET_X_LPARAM(lp),GET_Y_LPARAM(lp));
-            if (i==Back) hide();
+            if (i==Back) { if (desktopNumber) explain(); else hide(); }
             else if (i==More || i==Add) {
                 POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)}; ClientToScreen(hwnd,&p); menu(i,p);
             } else {
@@ -326,7 +479,12 @@ bool createWindow(Desktop& app, HINSTANCE instance) {
 }
 
 #ifndef DESKGLADE_TEST
-int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show) {
+    if (!_wcsicmp(args,L"--exit")) {
+        HWND old=FindWindowW(windowClass,caption);
+        if (old) PostMessageW(old,WM_CLOSE,0,0);
+        return 0;
+    }
     HANDLE guard=CreateMutexW(nullptr,FALSE,L"Local\\DeskGlade.App.0");
     if (!guard) return 1;
     if (GetLastError()==ERROR_ALREADY_EXISTS) {
@@ -350,11 +508,25 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
             result=1;
         } else if (!createWindow(app,instance)) result=1;
         else {
-            app.start();
-            if (show!=SW_HIDE || !app.hasTray) app.reveal();
+            int requested=0;
+            if (!wcsncmp(args,L"--desktop ",10)) requested=_wtoi(args+10);
+            app.start(requested,show==SW_HIDE);
             MSG msg{};
-            while (GetMessageW(&msg,nullptr,0,0)>0) {
-                TranslateMessage(&msg); DispatchMessageW(&msg);
+            bool running=true;
+            while (running) {
+                DWORD count=app.listening ? 1 : 0;
+                DWORD wake=MsgWaitForMultipleObjectsEx(count,&app.views.changed,INFINITE,
+                                                        QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+                if (wake==WAIT_FAILED) { result=1; break; }
+                if (count && wake==WAIT_OBJECT_0) {
+                    app.listening=app.views.listen();
+                    if (app.desktopNumber || app.waitingForDesktop)
+                        SetTimer(app.hwnd,desktopChanged,180,nullptr);
+                }
+                while (PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
+                    if (msg.message==WM_QUIT) { running=false; break; }
+                    TranslateMessage(&msg); DispatchMessageW(&msg);
+                }
             }
         }
     }

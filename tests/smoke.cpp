@@ -31,7 +31,7 @@ static void drop(HWND window, const std::wstring& path) {
     SendMessageW(window,WM_DROPFILES,reinterpret_cast<WPARAM>(mem),0);
 }
 
-static void exercise() {
+static void exercise(bool live) {
     Desktop app;
     assert(createWindow(app,GetModuleHandleW(nullptr)));
     auto testDir=fs::current_path()/(L"fixture-"+std::to_wstring(GetCurrentProcessId()));
@@ -59,7 +59,9 @@ static void exercise() {
     Links copy; copy.file=app.links.file;
     assert(copy.read() && copy.entries==app.links.entries);
     assert(!copy.add((testDir/L"项目计划 01.TXT").wstring()));
+    app.desktopNumber=2;
     preview(app,1440,900,144,L"populated.png");
+    app.desktopNumber=0;
     assert(app.hit(65,65)==0);
     assert(app.hit(65,210)==1);
     assert(app.hit(int((app.dockX()+365)*1.5f),int((app.dockY()+26)*1.5f))==More);
@@ -82,17 +84,52 @@ static void exercise() {
     assert(app.page==0 && app.pages()==1);
     app.hasHotkey=true; app.hide(); app.hasHotkey=false;
     assert(!app.backdrop && app.icons.empty());
+    GUID first={1234}, second={5678};
+    Workspaces sampleViews;
+    sampleViews.order={first,second};
+    assert(sampleViews.number(second)==2 && sampleViews.number(GUID_NULL)==0);
+    assert(Workspaces::saved(app.links.file)==GUID_NULL);
+    assert(Workspaces::save(app.links.file,second));
+    assert(Workspaces::saved(app.links.file)==second);
+    assert(Workspaces::save(app.links.file,GUID_NULL));
+    assert(Workspaces::saved(app.links.file)==GUID_NULL);
+    if (live) {
+        assert(app.views.query() && app.views.order.size()>=2);
+        app.listening=app.views.listen();
+        assert(app.listening);
+        GUID original=app.views.current;
+        GUID away=app.views.order[original==app.views.order[0]?1:0];
+        app.links.entries.clear();
+        app.hasHotkey=true;
+        assert(!app.attach(GUID_NULL,true));
+        assert(app.attach(away,true));
+        assert(Workspaces::saved(app.links.file)==away);
+        assert(app.views.owner(app.hwnd)==away);
+        BOOL here=TRUE;
+        assert(SUCCEEDED(app.views.manager->IsWindowOnCurrentVirtualDesktop(app.hwnd,&here)) && !here);
+        assert(app.views.query() && app.views.current==original);
+        assert(app.desktopNumber==app.views.number(away) && IsWindowVisible(app.hwnd));
+        app.beginSetup();
+        assert(app.waitingForDesktop);
+        app.key(VK_ESCAPE);
+        assert(!app.waitingForDesktop && app.binding==away);
+        app.detach();
+        assert(!IsWindowVisible(app.hwnd) && Workspaces::saved(app.links.file)==GUID_NULL);
+        app.hasHotkey=false;
+        std::puts("PASS: native workspace placement, persistence, visibility, cancellation, detach");
+    }
+    fs::remove(Workspaces::settings(app.links.file));
     { std::ofstream out(app.links.file.c_str(),std::ios::binary); out.put(-1); }
     assert(!copy.read());
     DestroyWindow(app.hwnd);
     fs::remove(app.links.file); fs::remove(sample); fs::remove(folder); fs::remove(testDir);
 }
-int main() {
+int main(int argc, char** argv) {
     assert(SUCCEEDED(OleInitialize(nullptr)));
     gp::GdiplusStartupInput input;
     ULONG_PTR token=0;
     assert(gp::GdiplusStartup(&token,&input,nullptr)==gp::Ok);
-    exercise();
+    exercise(argc==2 && !strcmp(argv[1],"--live"));
     gp::GdiplusShutdown(token);
     OleUninitialize();
     std::puts("PASS: Unicode, duplicate drop, file safety, persistence, pagination, hit testing, hidden cache, invalid list");
