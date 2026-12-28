@@ -1,10 +1,10 @@
 // Manual integration check. Only aggregate window counts and DeskGlade's
 // assignment are printed. No titles, desktop IDs, or application data.
 #include <windows.h>
-#include <dwmapi.h>
 #include <cstdio>
+#include <shellapi.h>
+#include "../src/links.h"
 #include "../src/virtual_desktop.h"
-#pragma comment(lib, "dwmapi.lib")
 
 struct Snapshot {
     Workspaces views;
@@ -15,21 +15,23 @@ struct Snapshot {
         if (GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&WS_EX_TOOLWINDOW) return TRUE;
         int index=snap.views.number(snap.views.owner(hwnd));
         if (!index) return TRUE;
-        wchar_t name[100]{};
-        GetClassNameW(hwnd,name,100);
-        if (!wcscmp(name,L"DeskGlade.Shortcuts.Main")) {
-            BOOL current=FALSE; DWORD cloaked=0;
-            snap.views.manager->IsWindowOnCurrentVirtualDesktop(hwnd,&current);
-            DwmGetWindowAttribute(hwnd,DWMWA_CLOAKED,&cloaked,sizeof(cloaked));
-            RECT r{}; GetWindowRect(hwnd,&r);
-            printf("DeskGlade assigned=%d onCurrent=%d cloaked=%lu minimized=%d area=%ldx%ld\n",
-                   index,current,cloaked,IsIconic(hwnd),r.right-r.left,r.bottom-r.top);
-        } else if (GetWindowTextLengthW(hwnd)>0) ++snap.counts[index-1];
+        if (GetWindowTextLengthW(hwnd)>0) ++snap.counts[index-1];
         return TRUE;
     }
     bool report() {
         if (!views.query()) return false;
         printf("Active desktop=%d\n",views.number(views.current));
+        HWND window=FindWindowW(L"DeskGlade.Shortcuts.Main",L"DeskGlade");
+        if (window) {
+            LONG_PTR style=GetWindowLongPtrW(window,GWL_EXSTYLE);
+            NOTIFYICONIDENTIFIER icon{};
+            icon.cbSize=sizeof(icon); icon.hWnd=window; icon.uID=1;
+            RECT rect{};
+            bool tray=SUCCEEDED(Shell_NotifyIconGetRect(&icon,&rect));
+            printf("DeskGlade selected=%d visible=%d toolWindow=%d appWindow=%d tray=%d\n",
+                views.number(Workspaces::saved(Links::location())),IsWindowVisible(window),
+                !!(style&WS_EX_TOOLWINDOW),!!(style&WS_EX_APPWINDOW),tray);
+        }
         counts.resize(views.order.size());
         EnumWindows(count,reinterpret_cast<LPARAM>(this));
         for (int i=0;i<int(counts.size());++i)

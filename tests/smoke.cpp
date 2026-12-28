@@ -34,6 +34,8 @@ static void drop(HWND window, const std::wstring& path) {
 static void exercise(bool live) {
     Desktop app;
     assert(createWindow(app,GetModuleHandleW(nullptr)));
+    auto style=GetWindowLongPtrW(app.hwnd,GWL_EXSTYLE);
+    assert((style&WS_EX_TOOLWINDOW) && !(style&WS_EX_APPWINDOW));
     auto testDir=fs::current_path()/(L"fixture-"+std::to_wstring(GetCurrentProcessId()));
     assert(fs::create_directory(testDir));
     app.links.file=(testDir/L"links.txt").wstring();
@@ -103,12 +105,28 @@ static void exercise(bool live) {
         app.hasHotkey=true;
         assert(!app.attach(GUID_NULL,true));
         assert(app.attach(away,true));
+        assert(!IsWindowVisible(app.hwnd) && app.binding==away);
+        app.hasTray=true;
+        app.present(away);
+        assert(IsWindowVisible(app.hwnd));
+        app.present(original);
+        assert(!IsWindowVisible(app.hwnd) && !app.parked);
+        app.present(away);
+        assert(IsWindowVisible(app.hwnd));
+        SendMessageW(app.hwnd,WM_SYSCOMMAND,SC_MINIMIZE,0);
+        assert(!IsWindowVisible(app.hwnd) && IsWindow(app.hwnd) && app.binding==away && app.parked);
+        app.present(away);
+        assert(!IsWindowVisible(app.hwnd));
+        assert(app.attach(away,false));
+        app.present(away);
+        SendMessageW(app.hwnd,WM_CLOSE,0,0);
+        assert(!IsWindowVisible(app.hwnd) && IsWindow(app.hwnd) && app.binding==away && app.parked);
+        assert(app.attach(away,false));
+        app.hasTray=false;
         assert(Workspaces::saved(app.links.file)==away);
-        assert(app.views.owner(app.hwnd)==away);
-        BOOL here=TRUE;
-        assert(SUCCEEDED(app.views.manager->IsWindowOnCurrentVirtualDesktop(app.hwnd,&here)) && !here);
+        app.syncDesktop();
         assert(app.views.query() && app.views.current==original);
-        assert(app.desktopNumber==app.views.number(away) && IsWindowVisible(app.hwnd));
+        assert(app.desktopNumber==app.views.number(away) && !IsWindowVisible(app.hwnd));
         app.beginSetup();
         assert(app.waitingForDesktop);
         app.key(VK_ESCAPE);
@@ -116,7 +134,7 @@ static void exercise(bool live) {
         app.detach();
         assert(!IsWindowVisible(app.hwnd) && Workspaces::saved(app.links.file)==GUID_NULL);
         app.hasHotkey=false;
-        std::puts("PASS: native workspace placement, persistence, visibility, cancellation, detach");
+        std::puts("PASS: tray-only taskbar state, minimize, close, restore, native workspace placement, persistence, detach");
     }
     fs::remove(Workspaces::settings(app.links.file));
     { std::ofstream out(app.links.file.c_str(),std::ios::binary); out.put(-1); }

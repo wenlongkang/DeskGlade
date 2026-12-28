@@ -6,7 +6,7 @@
 #include <string>
 
 // Explorer publishes desktop order here on current Windows builds. Treat this
-// as optional, read-only state. Only the public COM API moves our own window.
+// as optional, read-only state. Never modify Explorer's desktop order.
 struct Workspaces {
     IVirtualDesktopManager* manager = nullptr;
     std::vector<GUID> order;
@@ -86,11 +86,5 @@ struct Workspaces {
         GUID id{};
         if (!manager || FAILED(manager->GetWindowDesktopId(window,&id))) return GUID_NULL;
         return id;
-    }
-    bool moveOwn(HWND window, const GUID& id) const {
-        DWORD pid=0; GetWindowThreadProcessId(window,&pid);
-        if (!manager || pid!=GetCurrentProcessId() || !number(id)) return false;
-        if (owner(window)==id) return true;
-        return SUCCEEDED(manager->MoveWindowToDesktop(window,id)) && owner(window)==id;
     }
 };

@@ -10,7 +10,7 @@
 namespace {
 constexpr wchar_t caption[] = L"DeskGlade";
 constexpr wchar_t windowClass[] = L"DeskGlade.Shortcuts.Main";
-constexpr UINT trayMessage = WM_APP+1, activateMessage = WM_APP+2;
+constexpr UINT trayMessage = WM_APP+1, activateMessage = WM_APP+2, quitMessage = WM_APP+3;
 enum Command { PickFile=1, PickFolder, Return, Exit, Launch, Remove, Show,
                NewDesktop, Unbind, CancelNew, DesktopBase=100 };
 constexpr UINT_PTR setupTimeout=81, desktopChanged=82;
@@ -20,10 +20,9 @@ struct Desktop : Surface {
     NOTIFYICONDATAW tray{};
     bool hasTray=false, hasHotkey=false, modal=false;
     Workspaces views;
-    GUID binding{};
+    GUID binding{},plainDesktop{};
     std::vector<GUID> previous;
-    bool listening=false;
-
+    bool listening=false, parked=false;
     void warn(const wchar_t* message) {
         modal=true;
         MessageBoxW(hwnd,message,caption,MB_OK|MB_ICONINFORMATION);
@@ -49,24 +48,31 @@ struct Desktop : Surface {
         lstrcpynW(info.szInfo,message.c_str(),ARRAYSIZE(info.szInfo));
         Shell_NotifyIconW(NIM_MODIFY,&info);
     }
+    void withdraw() {
+        ShowWindow(hwnd,SW_HIDE);
+        release();
+        selected=hot=None;
+    }
+    // WS_EX_TOOLWINDOW keeps the surface out of the taskbar. Explorer doesn't
+    // assign such windows a desktop ID, so show the surface only on its saved
+    // desktop. Never steal focus from applications when a desktop becomes active.
+    void present(const GUID& active) {
+        if (parked || active!=binding) { withdraw(); return; }
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+            fit();
+            SetWindowPos(hwnd,HWND_BOTTOM,0,0,0,0,
+                         SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+            refresh();
+        }
+    }
     bool attach(const GUID& id, bool persist) {
-        if (id==GUID_NULL || !views.query() || !views.number(id)) return false;
-        // The shell needs a visible top-level window before it can assign a desktop.
-        // Keep it out of the work area until the shell confirms its destination.
-        bool hidden=!IsWindowVisible(hwnd);
-        if (hidden) {
-            SetWindowPos(hwnd,HWND_BOTTOM,-16000,-16000,2,2,SWP_NOACTIVATE|SWP_SHOWWINDOW);
-        }
-        if (!views.moveOwn(hwnd,id)) {
-            if (hidden) ShowWindow(hwnd,SW_HIDE);
-            return false;
-        }
+        if (id==GUID_NULL || !listening || !views.query() || !views.number(id)) return false;
         binding=id; desktopNumber=views.number(id);
+        parked=false;
         cancelSetup();
         if (persist && !Workspaces::save(links.file,id))
             notify(L"这次绑定已生效，但无法保存到下次启动。");
-        fit();
-        SetWindowPos(hwnd,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        present(views.current);
         refresh();
         return true;
     }
@@ -88,7 +94,10 @@ struct Desktop : Surface {
         refresh();
     }
     void syncDesktop() {
-        if (!views.query()) return;
+        if (!views.query()) {
+            if (desktopNumber) withdraw();
+            return;
+        }
         if (waitingForDesktop && views.order.size()>previous.size() &&
             std::find(previous.begin(),previous.end(),views.current)==previous.end()) {
             GUID fresh=views.current;
@@ -98,20 +107,18 @@ struct Desktop : Surface {
             }
             return;
         }
-        if (binding==GUID_NULL) return;
+        if (binding==GUID_NULL) {
+            if (IsWindowVisible(hwnd) && plainDesktop!=GUID_NULL && plainDesktop!=views.current)
+                withdraw();
+            return;
+        }
         if (!views.number(binding)) {
             detach();
             notify(L"绑定的桌面已关闭，DeskGlade 已收起。");
             return;
         }
         desktopNumber=views.number(binding);
-        if (views.current==binding) {
-            if (IsIconic(hwnd)) ShowWindow(hwnd,SW_SHOWNOACTIVATE);
-            fit();
-            refresh();
-        } else {
-            release();
-        }
+        present(views.current);
     }
 
     void fit() {
@@ -122,23 +129,24 @@ struct Desktop : Surface {
     }
     void reveal() {
         if (modal) return;
-        if (desktopNumber && views.query() && views.current!=binding) {
+        if (desktopNumber && (!views.query() || views.current!=binding)) {
+            parked=false;
             notify(L"DeskGlade 在桌面 "+std::to_wstring(desktopNumber)+
                    L"。请按 Win + Ctrl + ← 或 → 切换，或按 Win + Tab 选择。");
             return;
         }
+        parked=false;
+        if (!desktopNumber) plainDesktop=views.query()?views.current:GUID_NULL;
         fit();
         ShowWindow(hwnd,SW_RESTORE);
-        if (!desktopNumber && views.query()) views.moveOwn(hwnd,views.current);
         SetForegroundWindow(hwnd);
         refresh();
     }
     void hide() {
         if (modal) return;
         if (!hasTray && !hasHotkey) { DestroyWindow(hwnd); return; }
-        ShowWindow(hwnd,SW_HIDE);
-        release();
-        selected=hot=None;
+        parked=true;
+        withdraw();
     }
     void toggle() {
         if (desktopNumber) { reveal(); return; }
@@ -319,6 +327,8 @@ struct Desktop : Surface {
                 }
                 AppendMenuW(popup,MF_POPUP,reinterpret_cast<UINT_PTR>(list),L"绑定到已有桌面");
             }
+            if (hasTray && IsWindowVisible(hwnd) && (fromTray || desktopNumber))
+                option(Return,L"收起到系统托盘");
             if (desktopNumber) option(Unbind,L"解除绑定，恢复普通窗口模式");
             AppendMenuW(popup,MF_SEPARATOR,0,nullptr);
             option(Exit,L"退出 DeskGlade");
@@ -375,12 +385,16 @@ struct Desktop : Surface {
             SetTimer(hwnd,desktopChanged,500,nullptr); return 0;
         }
         switch(msg) {
+        case quitMessage: DestroyWindow(hwnd); return 0;
+        case WM_CLOSE:
+            if (hasTray) hide(); else DestroyWindow(hwnd);
+            return 0;
         case WM_TIMER:
             if (wp==setupTimeout) cancelSetup();
             if (wp==desktopChanged) { KillTimer(hwnd,desktopChanged); syncDesktop(); }
             return 0;
         case WM_SYSCOMMAND:
-            if (desktopNumber && (wp&0xfff0)==SC_MINIMIZE) return 0;
+            if ((wp&0xfff0)==SC_MINIMIZE && hasTray) { hide(); return 0; }
             break;
         case WM_HOTKEY: toggle(); return 0;
         case activateMessage: reveal(); return 0;
@@ -473,7 +487,7 @@ bool createWindow(Desktop& app, HINSTANCE instance) {
     wc.hCursor=LoadCursorW(nullptr,IDC_ARROW); wc.hIcon=app.logo;
     wc.style=CS_DBLCLKS;
     if (!RegisterClassW(&wc)) return false;
-    return CreateWindowExW(WS_EX_ACCEPTFILES|WS_EX_APPWINDOW,windowClass,caption,WS_POPUP,
+    return CreateWindowExW(WS_EX_ACCEPTFILES|WS_EX_TOOLWINDOW,windowClass,caption,WS_POPUP,
         0,0,0,0,nullptr,nullptr,instance,&app)!=nullptr;
 }
 }
@@ -482,7 +496,7 @@ bool createWindow(Desktop& app, HINSTANCE instance) {
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show) {
     if (!_wcsicmp(args,L"--exit")) {
         HWND old=FindWindowW(windowClass,caption);
-        if (old) PostMessageW(old,WM_CLOSE,0,0);
+        if (old) PostMessageW(old,quitMessage,0,0);
         return 0;
     }
     HANDLE guard=CreateMutexW(nullptr,FALSE,L"Local\\DeskGlade.App.0");
@@ -520,8 +534,11 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show) {
                 if (wake==WAIT_FAILED) { result=1; break; }
                 if (count && wake==WAIT_OBJECT_0) {
                     app.listening=app.views.listen();
-                    if (app.desktopNumber || app.waitingForDesktop)
+                    if (app.desktopNumber || app.waitingForDesktop || IsWindowVisible(app.hwnd)) {
+                        app.syncDesktop();
+                        // Explorer may publish the order and the active ID separately.
                         SetTimer(app.hwnd,desktopChanged,180,nullptr);
+                    }
                 }
                 while (PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
                     if (msg.message==WM_QUIT) { running=false; break; }
